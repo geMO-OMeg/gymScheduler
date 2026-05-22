@@ -318,6 +318,16 @@ def attempt_solve(classes, program_equipment):
 
     # Cross-class constraints
     _apply_equipment_conflict_constraints(model, equip_usage)
+
+    logger.debug("=== EQUIPMENT USAGE SUMMARY ===")
+    for equip, intervals in equip_usage.items():
+        logger.debug(" %s: %d intervals", equip, len(intervals))
+
+    logger.debug("=== ROOM USAGE SUMMARY ===")
+    for room, intervals in room_usage.items():
+        logger.debug(" %s: %d intervals", room, len(intervals))
+
+
     _apply_room_constraints(model, room_usage)
     _apply_bg_floor_sharing_constraints(model, bg_floor_usage)
 
@@ -634,6 +644,8 @@ def _apply_room_constraints(model, room_usage):
         None — adds constraints to model in place
     """
     for room, intervals in room_usage.items():
+        if room == "main_gym":
+            continue
         if len(intervals) > 1:
             model.add_no_overlap(intervals)
 

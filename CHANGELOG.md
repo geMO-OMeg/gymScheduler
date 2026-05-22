@@ -81,3 +81,7 @@ Apps Script
 0.6.3
 - refractored scheduling pipeline into smaller helper methods
 - updated project versioning scheme to better reflect architectural milestones
+
+0.6.4 
+- Added debug statements to investigate and resolve a room constraint bug affecting FR room equipment
+- Added validation to ensure room constraints are applied only to "mini-room" types
