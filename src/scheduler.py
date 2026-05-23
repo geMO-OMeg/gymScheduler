@@ -286,7 +286,8 @@ def attempt_solve(classes, program_equipment):
         n = len(equipment_list)
         window_start = start_minutes + warmup_time
         break_duration = 15 if is_competitive_program(program) else 0
-        window_end = window_start + (block_time * n) + break_duration
+        conditioning_duration = entry.get("conditioning_duration", 0)
+        window_end = window_start + (block_time * n) + break_duration + conditioning_duration
 
         class_key = (program, print_col, requested_time)
         class_usage_list[class_key] = {
@@ -314,6 +315,13 @@ def attempt_solve(classes, program_equipment):
             block_time, n, window_start, window_end,
             class_usage_list, class_key,
             break_deviations, priority_deviations
+        )
+
+        _apply_conditioning_constraint(
+            model, program, print_col,
+            block_time, n, window_start, window_end,
+            conditioning_duration,
+            class_usage_list, class_key
         )
 
     # Cross-class constraints
@@ -604,6 +612,97 @@ def _apply_break_constraint(
                 "Priority preference added for %s | %s | col %s",
                 equip, program, print_col
             )
+# ── Conditioning block constaints ──────────────────────────────────────────
+
+def _apply_conditioning_constraint(
+        model, program, print_col,
+        block_time, n, window_start, window_end,
+        conditioning_duration,
+        class_usage_list, class_key
+):
+    """
+    For competitive classes with a conditioning block flagged by the manager:
+    adds a moveable conditioning interval that cannot overlap any equipment 
+    block or break, must not be the first or last block, and can be used
+    strategically to avoid equipment conflicts.
+    Comp Valut can be shortened to accommodate conditioning if needed 
+    (handled separately during output. Not enforced here).
+
+    Args:
+        model: CP-SAT model
+        program: uppercase program name
+        print_col: coach column letter
+        block_time: duration in minutes per equipment block
+        n: number of equipment blocks
+        window_start: earliest start minute for equipment blocks
+        conditioning_duration: duration in minutes (0 if no conditioning)
+        class_usage_list: dict mapping class_key: class data
+        class_key: tuple (program, print_col, requested_time)
+
+    Returns:
+        None: adds constraints to model and stores conditioning data in 
+        class_usage_list[class_key] in place
+    """
+    if conditioning_duration <= 0:
+        return
+    
+    if not is_competitive_program(program):
+        logger.warning(
+            "Conditioning block requested for non-competitive program %s -- skipping",
+            program
+        )
+        return
+    
+    cond_start = model.new_int_var(
+        window_start,
+        window_end - conditioning_duration,
+        f"cond_start_{program}_{print_col}"
+    )
+    cond_end = model.new_int_var(
+        window_start + conditioning_duration,
+        window_end,
+        f"cond_end_{program}_{print_col}"
+    )
+    cond_interval = model.new_interval_var(
+        cond_start,
+        conditioning_duration,
+        cond_end,
+        f"cond_interval_{program}_{print_col}"
+    )
+
+    items = class_usage_list[class_key]["items"]
+
+    # Conditioning cannot overlap any equipment block
+    no_overlap_intervals = [item["interval"] for item in items] + [cond_interval]
+
+    # Also cannot overlap break if present
+    if "break" in class_usage_list[class_key]:
+        break_info = class_usage_list[class_key]["break"]
+        no_overlap_intervals.append(model.new_interval_var(
+            break_info["start"],
+            15,
+            break_info["end"],
+            f"break_ref_{program}_{print_col}"
+        ))
+
+    model.add_no_overlap(no_overlap_intervals)
+
+    # Hard constraint 1: at least one equipment block before conditioning
+    model.add(cond_start >= window_start + block_time)
+
+    # Hard constraint 2: at least one equipment block after conditioning
+    model.add(cond_end <= window_end - block_time)
+
+    class_usage_list[class_key]["conditioning"] = {
+        "start": cond_start,
+        "end": cond_end,
+        "duration": conditioning_duration
+    }
+
+    logger.debug(
+        "Conditioning constraint added for %s | col %s | duration=%d",
+        program, print_col, conditioning_duration
+    )
 
 
 # ── Cross-class equipment constraints ──────────────────────────────────────────
@@ -740,10 +839,17 @@ def _apply_intra_class_constraints(model, class_usage_list, equip_intervals):
 
         prog_name = class_key[0]
         if is_competitive_program(prog_name) and "break" in data:
-            model.add(max_end - min_start == total_duration + 15)
+            extra = 15 # break time
+            if "conditioning" in data:
+                extra += data["conditioning"]["duration"]
+            model.add(max_end - min_start == total_duration + extra)
             break_info = data["break"]
             model.add(break_info["start"] >= min_start)
             model.add(break_info["end"] <= max_end)
+            if "conditioning" in data:
+                cond_info = data["conditioning"]
+                model.add(cond_info["start"] >= min_start)
+                model.add(cond_info["end"] <= max_end)
         else:
             model.add(max_end - min_start == total_duration)
 
@@ -968,14 +1074,31 @@ def solve_model(model, equip_intervals, class_usage_list=None):
             except Exception as e:
                 logger.error("BREAK VALUE ERROR | %s", str(e))
 
+        # 2c. Add conditioning block if present
+        cond_data = class_usage_list.get(usage_key, {}).get("conditioning")
+        if cond_data:
+            try:
+                c_start = solver.Value(cond_data["start"])
+                c_end = solver.Value(cond_data["end"])
+                logger.debug("CONDITIONING OUTPUT | %s --> %s",
+                             to_time_str(c_start), to_time_str(c_end))
+                for t in range(c_start, c_end, 5):
+                    coaches[print_col]["blocks"].append({
+                        "time": to_time_str(t),
+                        "label": "CONDITIONING",
+                        "program": entries_sorted[0]["program"]
+                    })
+            except Exception as e:
+                logger.error("CONDITIONING VALUE ERROR | %s", str(e))
+
         # 3. Add cooldown blocks for this class
         if last_entry["cooldown_time"] > 0:
+            candidates = [solver.Value(last_entry["end"])]
             if break_data:
-                b_end_val = solver.Value(break_data["end"])
-                cooldown_start = max(solver.Value(last_entry["end"]), b_end_val)
-            else:
-                cooldown_start = solver.Value(last_entry["end"])
-                                     
+                candidates.append(solver.Value(break_data["end"]))
+            if cond_data:
+                candidates.append(solver.Value(cond_data["end"]))
+            cooldown_start = max(candidates)
             cooldown_end = cooldown_start + last_entry["cooldown_time"]
             for t in range(cooldown_start, cooldown_end, 5):
                 coaches[print_col]["blocks"].append({

@@ -85,3 +85,6 @@ Apps Script
 0.6.4 
 - Added debug statements to investigate and resolve a room constraint bug affecting FR room equipment
 - Added validation to ensure room constraints are applied only to "mini-room" types
+
+0.7.0
+- Added functionality to add conditioning blocks to comp classes
