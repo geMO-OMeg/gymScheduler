@@ -88,3 +88,7 @@ Apps Script
 
 0.7.0
 - Added functionality to add conditioning blocks to comp classes
+
+0.7.1
+- fixed bug forcing comp class priority for specific equipment when it could be rescheduled to accommodate rec classes
+- divide error messages to clarify exact issues with scheduling instead of a general error
