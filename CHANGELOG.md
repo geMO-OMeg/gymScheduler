@@ -85,3 +85,14 @@ Apps Script
 0.6.4 
 - Added debug statements to investigate and resolve a room constraint bug affecting FR room equipment
 - Added validation to ensure room constraints are applied only to "mini-room" types
+
+0.7.0
+- Added functionality to add conditioning blocks to comp classes
+
+0.7.1
+- fixed bug forcing comp class priority for specific equipment when it could be rescheduled to accommodate rec classes
+- divide error messages to clarify exact issues with scheduling instead of a general error
+
+0.7.2
+- update error messages for clearer issue-specific messages
+- added a room constraint for equipment in FR room which had been removed in 0.6.4

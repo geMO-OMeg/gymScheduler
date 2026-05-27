@@ -26,6 +26,22 @@ logging.basicConfig(
 )
 logger = logging.getLogger("scheduler")
 
+MINI_ROOM_PROGRAMS = {"TOTS", "KINDER", "KINDER +", "BBYS", "TOD"}
+
+CONDITIONING_DURATIONS = {
+        "8 HR XCEL": 45,
+        "10 HR XCEL": 45,
+        "12 HR XCEL": 45,
+        "12 HR JO": 45,
+        "16 HR JO": 45,
+        "9 HR JO": 30,
+    }
+
+COMPETITIVE_PROGRAMS = {
+    "16 HR JO", "12 HR JO", "9 HR JO", "12 HR XCEL",
+    "10 HR XCEL", "8 HR XCEL", "LAURELETTES"
+}
+
 #Helper method to  
 def to_time_str(minutes):
     h = minutes // 60
@@ -42,8 +58,6 @@ def get_room(equip_name):
     return "main_gym"
 
 #Helper method for attempt_solve() to identify grouping constraint for young classes
-MINI_ROOM_PROGRAMS = {"TOTS", "KINDER", "KINDER +", "BBYS", "TOD"}
-
 def is_mini_room_program(program):
     name = program.strip().upper()
     if name.endswith(" B"):
@@ -51,11 +65,6 @@ def is_mini_room_program(program):
     return name in MINI_ROOM_PROGRAMS
 
 #Helper method for attempt_solve() to identify competitive classes 
-COMPETITIVE_PROGRAMS = {
-    "16 HR JO", "12 HR JO", "9 HR JO", "12 HR XCEL",
-    "10 HR XCEL", "8 HR XCEL", "LAURELETTES"
-}
-
 def is_competitive_program(program):
     name = program.strip().upper()
 #    logger.debug("is_competitive check: input='%s' | cleaned='%s' | result=%s",
@@ -65,6 +74,14 @@ def is_competitive_program(program):
 
 def run_scheduler(day, classes, event_map):
     logger.debug("run_scheduler called: day=%s, %d classes", day, len(classes))
+
+    for c in classes:
+        logger.debug(f"CLASS LIST | program=%s | col=%s | start=%s | warmup=%d | block=%d | cooldown=%d | conditioning=%s",
+                     c["program"], c["print_col"], to_time_str(c["start_minutes"]),
+                     c["warmup_time"], c["block_time"], c["cooldown_time"],
+                     c.get("conditioning", False)
+        )
+
 
     program_equipment = {
         entry["program"].strip().upper(): entry["events"]
@@ -91,14 +108,34 @@ def run_scheduler(day, classes, event_map):
                             )
                             if msg not in conflict_msgs:
                                 conflict_msgs.append(msg)
-                result["conflicts"] = conflict_msgs or [
-                    f"{c['program']} (col {c['print_col']}) could not be scheduled — equipment conflict"
+                reason_messages = {
+                    "mini_room_capacity": "mini room capacity exceeded.  Cannot schedule simultaneously with another mini room class",
+                    "fr_room_capacity": "FR room capacity exceeded. Cannot schedule simultaneously with another FR room class",
+                    "equipment_conflict": "equipment conflict"
+                }
+                
+                flagged_msgs = [
+                    f"{c['program']} (col {c['print_col']}) at {c['requested_time']} could not be scheduled — "
+                    f"{reason_messages.get(c.get('conflict_reason', 'equipment_conflict'), 'equipment_conflict')}"
                     for c in flagged
                 ]
+                result["conflicts"] = conflict_msgs + flagged_msgs if conflict_msgs else flagged_msgs
             return result
 
         # Infeasible — find and remove most conflicting class
         problem_class = find_most_conflicting(remaining, program_equipment)
+        program = problem_class["program"].strip().upper()
+        equipment = program_equipment.get(program, [])
+
+        # Determine which room is causing the conflict
+        rooms_used = set(get_room(e) for e in equipment)
+        if "fr_room" in rooms_used:
+            problem_class["conflict_reason"] = "fr_room_capacity"
+        elif "mini_room" in rooms_used:
+            problem_class["conflict_reason"] = "mini_room_capacity"
+        else:
+            problem_class["conflict_reason"] = "equipment_conflict"
+        
         logger.warning(
             "Removing conflicting class: %s col %s",
             problem_class["program"], problem_class["print_col"]
@@ -200,15 +237,24 @@ def add_flagged_classes(result, flagged, program_equipment):
         for equip in equipment_list:
             block_start = cursor
             block_end = cursor + block_time
-           
-            # Check if this equipment has any overlap with already-scheduled usage
-            usages = scheduled_usage.get(equip, [])
-            overlapping_programs = [
-                prog for (s, e, prog) in usages
-                if block_start < e and s < block_end
-            ]
-            is_conflict = len(overlapping_programs) > 0
-            conflicting_with = overlapping_programs[0] if overlapping_programs else None
+
+            reason = entry.get("conflict_reason", "equipment_conflict")
+
+            if reason == "mini_room_capacity":
+                is_conflict = get_room(equip) == "mini_room"
+                conflicting_with = "mini room capacity exceeded" if is_conflict else None
+            elif reason == "fr_room_capacity":
+                is_conflict = get_room(equip) == "fr_room"
+                conflicting_with = "FR room capacity exceeded" if is_conflict else None
+            else:
+                # Check if this equipment has any overlap with already-scheduled usage
+                usages = scheduled_usage.get(equip, [])
+                overlapping_programs = [
+                    prog for (s, e, prog) in usages
+                    if block_start < e and s < block_end
+                ]
+                is_conflict = len(overlapping_programs) > 0
+                conflicting_with = overlapping_programs[0] if overlapping_programs else None
 
             for t in range(block_start, block_end, 5):
                 block = {
@@ -286,7 +332,14 @@ def attempt_solve(classes, program_equipment):
         n = len(equipment_list)
         window_start = start_minutes + warmup_time
         break_duration = 15 if is_competitive_program(program) else 0
-        window_end = window_start + (block_time * n) + break_duration
+        conditioning_flag = entry.get("conditioning", False)
+        conditioning_duration = CONDITIONING_DURATIONS.get(program, 0) if conditioning_flag else 0
+        window_end = window_start + (block_time * n) + break_duration + conditioning_duration
+
+        logger.debug(
+            "CONDITIONING | %s | flag=%s | duration=%d",
+            program, conditioning_flag, conditioning_duration
+        )
 
         class_key = (program, print_col, requested_time)
         class_usage_list[class_key] = {
@@ -314,6 +367,13 @@ def attempt_solve(classes, program_equipment):
             block_time, n, window_start, window_end,
             class_usage_list, class_key,
             break_deviations, priority_deviations
+        )
+
+        _apply_conditioning_constraint(
+            model, program, print_col,
+            block_time, n, window_start, window_end,
+            conditioning_duration,
+            class_usage_list, class_key
         )
 
     # Cross-class constraints
@@ -434,7 +494,11 @@ def _build_equipment_intervals(
             "start": start_var,
             "end": end_var,
         })
-
+        logger.debug(
+            "FR ROOM PRESSURE | %s | window=%s-%s | fr_vault_intervals_in_window=%d",
+            program, to_time_str(window_start), to_time_str(window_end),
+            sum(1 for e in equipment_list if get_room(e) == "fr_room")
+        )
 
 # ── Grouping constraint ────────────────────────────────────────────────────────
 
@@ -478,6 +542,11 @@ def _apply_grouping_constraint(
     ]
 
     if not mini_items or not non_mini_items:
+        return
+    
+    if len(mini_items) <= 1:
+        logger.debug("Grouping skipped for %s | col %s | only %d mini item(s)",
+                     program, print_col, len(mini_items))
         return
 
     mini_first = model.new_bool_var(f"mini_first_{program}_{print_col}")
@@ -589,21 +658,111 @@ def _apply_break_constraint(
         program, print_col, to_time_str(midpoint)
     )
 
-    # Soft preference — Comp Vault and BG Floor as early as possible
-    PRIORITY_EQUIPMENT = {"COMP VAULT", "BG FLOOR"}
     for item, equip in zip(items, equipment_list):
-        if equip.strip().upper() in PRIORITY_EQUIPMENT:
-            prio_deviation = model.new_int_var(
-                0,
-                window_end - window_start,
-                f"prio_dev_{program}_{print_col}_{equip}"
-            )
-            model.add(prio_deviation == item["start"] - window_start)
-            priority_deviations.append(prio_deviation)
-            logger.debug(
-                "Priority preference added for %s | %s | col %s",
-                equip, program, print_col
-            )
+        if equip.strip().upper() == "BG FLOOR":
+            continue
+        prio_deviation = model.new_int_var(
+            0,
+            window_end - window_start,
+            f"prio_dev_{program}_{print_col}_{equip}"
+        )
+        model.add(prio_deviation == item["start"] - window_start)
+        priority_deviations.append(prio_deviation)
+        logger.debug(
+            "Priority preference added for %s | %s | col %s",
+            equip, program, print_col
+        )
+# ── Conditioning block constaints ──────────────────────────────────────────
+
+def _apply_conditioning_constraint(
+        model, program, print_col,
+        block_time, n, window_start, window_end,
+        conditioning_duration,
+        class_usage_list, class_key
+):
+    """
+    For competitive classes with a conditioning block flagged by the manager:
+    adds a moveable conditioning interval that cannot overlap any equipment 
+    block or break, must not be the first or last block, and can be used
+    strategically to avoid equipment conflicts.
+    Comp Valut can be shortened to accommodate conditioning if needed 
+    (handled separately during output. Not enforced here).
+
+    Args:
+        model: CP-SAT model
+        program: uppercase program name
+        print_col: coach column letter
+        block_time: duration in minutes per equipment block
+        n: number of equipment blocks
+        window_start: earliest start minute for equipment blocks
+        conditioning_duration: duration in minutes (0 if no conditioning)
+        class_usage_list: dict mapping class_key: class data
+        class_key: tuple (program, print_col, requested_time)
+
+    Returns:
+        None: adds constraints to model and stores conditioning data in 
+        class_usage_list[class_key] in place
+    """
+    if conditioning_duration <= 0:
+        return
+    
+    if not is_competitive_program(program):
+        logger.warning(
+            "Conditioning block requested for non-competitive program %s -- skipping",
+            program
+        )
+        return
+    
+    cond_start = model.new_int_var(
+        window_start,
+        window_end - conditioning_duration,
+        f"cond_start_{program}_{print_col}"
+    )
+    cond_end = model.new_int_var(
+        window_start + conditioning_duration,
+        window_end,
+        f"cond_end_{program}_{print_col}"
+    )
+    cond_interval = model.new_interval_var(
+        cond_start,
+        conditioning_duration,
+        cond_end,
+        f"cond_interval_{program}_{print_col}"
+    )
+
+    items = class_usage_list[class_key]["items"]
+
+    # Conditioning cannot overlap any equipment block
+    no_overlap_intervals = [item["interval"] for item in items] + [cond_interval]
+
+    # Also cannot overlap break if present
+    if "break" in class_usage_list[class_key]:
+        break_info = class_usage_list[class_key]["break"]
+        no_overlap_intervals.append(model.new_interval_var(
+            break_info["start"],
+            15,
+            break_info["end"],
+            f"break_ref_{program}_{print_col}"
+        ))
+
+    model.add_no_overlap(no_overlap_intervals)
+
+    # Hard constraint 1: at least one equipment block before conditioning
+    model.add(cond_start >= window_start + block_time)
+
+    # Hard constraint 2: at least one equipment block after conditioning
+    model.add(cond_end <= window_end - block_time)
+
+    class_usage_list[class_key]["conditioning"] = {
+        "start": cond_start,
+        "end": cond_end,
+        "duration": conditioning_duration
+    }
+
+    logger.debug(
+        "Conditioning constraint added for %s | col %s | duration=%d",
+        program, print_col, conditioning_duration
+    )
 
 
 # ── Cross-class equipment constraints ──────────────────────────────────────────
@@ -647,6 +806,7 @@ def _apply_room_constraints(model, room_usage):
         if room == "main_gym":
             continue
         if len(intervals) > 1:
+            logger.debug("room no-overlap added for %s | %d intervals", room, len(intervals))
             model.add_no_overlap(intervals)
 
 
@@ -740,10 +900,17 @@ def _apply_intra_class_constraints(model, class_usage_list, equip_intervals):
 
         prog_name = class_key[0]
         if is_competitive_program(prog_name) and "break" in data:
-            model.add(max_end - min_start == total_duration + 15)
+            extra = 15 # break time
+            if "conditioning" in data:
+                extra += data["conditioning"]["duration"]
+            model.add(max_end - min_start == total_duration + extra)
             break_info = data["break"]
             model.add(break_info["start"] >= min_start)
             model.add(break_info["end"] <= max_end)
+            if "conditioning" in data:
+                cond_info = data["conditioning"]
+                model.add(cond_info["start"] >= min_start)
+                model.add(cond_info["end"] <= max_end)
         else:
             model.add(max_end - min_start == total_duration)
 
@@ -769,7 +936,7 @@ def _apply_objective(model, break_deviations, priority_deviations):
     if break_deviations:
         all_deviations.extend(break_deviations)
     if priority_deviations:
-        all_deviations.extend([2 * d for d in priority_deviations])
+        all_deviations.extend([1 * d for d in priority_deviations])
     if all_deviations:
         model.minimize(sum(all_deviations))
 
@@ -866,7 +1033,7 @@ def solve_model(model, equip_intervals, class_usage_list=None):
 
     class_usage_list = class_usage_list or {}
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 10.0
+    solver.parameters.max_time_in_seconds = 30.0
     status = solver.Solve(model)
     logger.debug("Solver status: %s", solver.StatusName(status))
 
@@ -968,14 +1135,31 @@ def solve_model(model, equip_intervals, class_usage_list=None):
             except Exception as e:
                 logger.error("BREAK VALUE ERROR | %s", str(e))
 
+        # 2c. Add conditioning block if present
+        cond_data = class_usage_list.get(usage_key, {}).get("conditioning")
+        if cond_data:
+            try:
+                c_start = solver.Value(cond_data["start"])
+                c_end = solver.Value(cond_data["end"])
+                logger.debug("CONDITIONING OUTPUT | %s --> %s",
+                             to_time_str(c_start), to_time_str(c_end))
+                for t in range(c_start, c_end, 5):
+                    coaches[print_col]["blocks"].append({
+                        "time": to_time_str(t),
+                        "label": "CONDITIONING",
+                        "program": entries_sorted[0]["program"]
+                    })
+            except Exception as e:
+                logger.error("CONDITIONING VALUE ERROR | %s", str(e))
+
         # 3. Add cooldown blocks for this class
         if last_entry["cooldown_time"] > 0:
+            candidates = [solver.Value(last_entry["end"])]
             if break_data:
-                b_end_val = solver.Value(break_data["end"])
-                cooldown_start = max(solver.Value(last_entry["end"]), b_end_val)
-            else:
-                cooldown_start = solver.Value(last_entry["end"])
-                                     
+                candidates.append(solver.Value(break_data["end"]))
+            if cond_data:
+                candidates.append(solver.Value(cond_data["end"]))
+            cooldown_start = max(candidates)
             cooldown_end = cooldown_start + last_entry["cooldown_time"]
             for t in range(cooldown_start, cooldown_end, 5):
                 coaches[print_col]["blocks"].append({
