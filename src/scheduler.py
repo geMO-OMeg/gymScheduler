@@ -108,9 +108,15 @@ def run_scheduler(day, classes, event_map):
                             )
                             if msg not in conflict_msgs:
                                 conflict_msgs.append(msg)
+                reason_messages = {
+                    "mini_room_capacity": "mini room capacity exceeded.  Cannot schedule simultaneously with another mini room class",
+                    "fr_room_capacity": "FR room capacity exceeded. Cannot schedule simultaneously with another FR room class",
+                    "equipment_conflict": "equipment conflict"
+                }
+                
                 flagged_msgs = [
-                    f"{c['program']} (col {c['print_col']}) could not be scheduled — "
-                    f"{'mini room capacity exceeded, too many classes using mini-room' if is_mini_room_program(c['program']) else 'equipment conflict'}"
+                    f"{c['program']} (col {c['print_col']}) at {c['requested_time']} could not be scheduled — "
+                    f"{reason_messages.get(c.get('conflict_reason', 'equipment_conflict'), 'equipment_conflict')}"
                     for c in flagged
                 ]
                 result["conflicts"] = conflict_msgs + flagged_msgs if conflict_msgs else flagged_msgs
@@ -118,10 +124,18 @@ def run_scheduler(day, classes, event_map):
 
         # Infeasible — find and remove most conflicting class
         problem_class = find_most_conflicting(remaining, program_equipment)
-        problem_class["conflict_reason"] = (
-            "mini_room_capacity" if is_mini_room_program(problem_class["program"])
-            else "equipment_conflict"
-        )
+        program = problem_class["program"].strip().upper()
+        equipment = program_equipment.get(program, [])
+
+        # Determine which room is causing the conflict
+        rooms_used = set(get_room(e) for e in equipment)
+        if "fr_room" in rooms_used:
+            problem_class["conflict_reason"] = "fr_room_capacity"
+        elif "mini_room" in rooms_used:
+            problem_class["conflict_reason"] = "mini_room_capacity"
+        else:
+            problem_class["conflict_reason"] = "equipment_conflict"
+        
         logger.warning(
             "Removing conflicting class: %s col %s",
             problem_class["program"], problem_class["print_col"]
@@ -228,7 +242,10 @@ def add_flagged_classes(result, flagged, program_equipment):
 
             if reason == "mini_room_capacity":
                 is_conflict = get_room(equip) == "mini_room"
-                conflicting_with = "mini room capacity exceeded"
+                conflicting_with = "mini room capacity exceeded" if is_conflict else None
+            elif reason == "fr_room_capacity":
+                is_conflict = get_room(equip) == "fr_room"
+                conflicting_with = "FR room capacity exceeded" if is_conflict else None
             else:
                 # Check if this equipment has any overlap with already-scheduled usage
                 usages = scheduled_usage.get(equip, [])
@@ -477,7 +494,11 @@ def _build_equipment_intervals(
             "start": start_var,
             "end": end_var,
         })
-
+        logger.debug(
+            "FR ROOM PRESSURE | %s | window=%s-%s | fr_vault_intervals_in_window=%d",
+            program, to_time_str(window_start), to_time_str(window_end),
+            sum(1 for e in equipment_list if get_room(e) == "fr_room")
+        )
 
 # ── Grouping constraint ────────────────────────────────────────────────────────
 
@@ -638,6 +659,8 @@ def _apply_break_constraint(
     )
 
     for item, equip in zip(items, equipment_list):
+        if equip.strip().upper() == "BG FLOOR":
+            continue
         prio_deviation = model.new_int_var(
             0,
             window_end - window_start,
