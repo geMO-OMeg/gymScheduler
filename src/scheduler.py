@@ -82,7 +82,6 @@ def run_scheduler(day, classes, event_map):
                      c.get("conditioning", False)
         )
 
-
     program_equipment = {
         entry["program"].strip().upper(): entry["events"]
         for entry in event_map
@@ -93,7 +92,8 @@ def run_scheduler(day, classes, event_map):
     flagged = []
 
     while remaining:
-        result = attempt_solve(remaining, program_equipment)
+        # Pass 1: full constraints including rooms
+        result = attempt_solve(remaining, program_equipment, apply_room=True)
 
         if result["status"] == "ok":
             if flagged:
@@ -121,24 +121,40 @@ def run_scheduler(day, classes, event_map):
                 ]
                 result["conflicts"] = conflict_msgs + flagged_msgs if conflict_msgs else flagged_msgs
             return result
+        
+        # Pass 2: relax room constraints
+        logger.debug("Pass 1 infeasible: attempting pass 2 with no room constraints")
+        result_no_room = attempt_solve(remaining, program_equipment, apply_room=False)
 
-        # Infeasible — find and remove most conflicting class
-        problem_class = find_most_conflicting(remaining, program_equipment)
-        program = problem_class["program"].strip().upper()
-        equipment = program_equipment.get(program, [])
+        if result_no_room["status"] == "ok":
+            # Room constraint is the only problem then return result with room conflict warnings
+            logger.debug("Pass 2 feasible.  Room constraint is the conflict source")
+            room_conflicts = detect_room_conflicts(result_no_room, program_equipment)
+            result_no_room["conflicts"] = room_conflicts
+            result_no_room["status"] = "ok"
+            return result_no_room
+        
+        # Genuine equipment conflict: find and remove most conflicting class
+        program = lambda c: c["program"].strip().upper()
+        rooms_used = lambda c: set(get_room(e) for e in program_equipment.get(program(c), []))
 
         # Determine which room is causing the conflict
-        rooms_used = set(get_room(e) for e in equipment)
-        if "fr_room" in rooms_used:
+        problem_class = find_most_conflicting(remaining, program_equipment)
+        used_rooms = rooms_used(problem_class)
+        if "fr_room" in used_rooms:
             problem_class["conflict_reason"] = "fr_room_capacity"
-        elif "mini_room" in rooms_used:
+        elif "mini_room" in used_rooms:
             problem_class["conflict_reason"] = "mini_room_capacity"
         else:
             problem_class["conflict_reason"] = "equipment_conflict"
+
+        program = problem_class["program"].strip().upper()
+        equipment = program_equipment.get(program, [])
         
         logger.warning(
-            "Removing conflicting class: %s col %s",
-            problem_class["program"], problem_class["print_col"]
+            "Removing conflicting class: %s col %s | reason: %s",
+            problem_class["program"], problem_class["print_col"],
+            problem_class["conflict_reason"]
         )
         flagged.append(problem_class)
         remaining = [c for c in remaining if c != problem_class]
@@ -148,7 +164,7 @@ def run_scheduler(day, classes, event_map):
         "status": "infeasible",
         "coaches": [],
         "conflicts": [
-            f"{c['program']} (col {c['print_col']}) could not be scheduled"
+            f"{c['program']} (col {c['print_col']}) at {c['requested_time']} could not be scheduled"
             for c in flagged
         ]
     }
@@ -289,7 +305,7 @@ def add_flagged_classes(result, flagged, program_equipment):
 
 
 
-def attempt_solve(classes, program_equipment):
+def attempt_solve(classes, program_equipment, apply_room=True):
     """
     Builds and solves the CP-SAT model for a single day schedule.
     
@@ -334,12 +350,13 @@ def attempt_solve(classes, program_equipment):
         break_duration = 15 if is_competitive_program(program) else 0
         conditioning_flag = entry.get("conditioning", False)
         conditioning_duration = CONDITIONING_DURATIONS.get(program, 0) if conditioning_flag else 0
-        window_end = window_start + (block_time * n) + break_duration + conditioning_duration
 
         logger.debug(
             "CONDITIONING | %s | flag=%s | duration=%d",
             program, conditioning_flag, conditioning_duration
         )
+
+        window_end = window_start + (block_time * n) + break_duration + conditioning_duration
 
         class_key = (program, print_col, requested_time)
         class_usage_list[class_key] = {
@@ -387,20 +404,69 @@ def attempt_solve(classes, program_equipment):
     for room, intervals in room_usage.items():
         logger.debug(" %s: %d intervals", room, len(intervals))
 
-
-    _apply_room_constraints(model, room_usage)
+    if apply_room: 
+        _apply_room_constraints(model, room_usage)
+    
     _apply_bg_floor_sharing_constraints(model, bg_floor_usage)
-
-    # Intra-class constraints
-    _apply_intra_class_constraints(
-        model, class_usage_list, equip_intervals
-    )
-
-    # Objective
+    _apply_intra_class_constraints(model, class_usage_list, equip_intervals)
     _apply_objective(model, break_deviations, priority_deviations)
 
     return solve_model(model, equip_intervals, class_usage_list)
 
+
+# ── Detect Room ──────────────────────────────────────────────────────────
+
+def detect_room_conflicts(result, program_equipment):
+    """
+    After a no-room-constraint solve, detect which blocks are in the same 
+    room at overlapping times and tag them as conflicts.
+    Returns list of conflict message strings and mutates blocks in place
+    """
+    #Build a flat list of all placed blocks with their room
+    placed = []
+    for coach in result["coaches"]:
+        for block in coach["blocks"]:
+            if block["label"] in ("WARM UP", "COOL DOWN", "BREAK", "CONDITIONING"):
+                continue
+            room = get_room(block["label"])
+            if room == "main_gym":
+                continue
+            h, m = block["time"].split(":")
+            t = int(h) * 60 + int(m)
+            placed.append({
+                "time": t,
+                "room": room,
+                "label": block["label"],
+                "program": block["program"],
+                "print_col": coach["print_col"],
+                "block": block  #mutate conflict flag
+            })
+
+    conflict_msgs = []
+
+    for i, a in enumerate(placed):
+        for j, b in enumerate(placed):
+            if i >= j:
+                continue
+            if a["room"] != b["room"]:
+                continue
+            # Each block is 5min
+            if a["time"] < b["time"] + 5 and b["time"] < a["time"] + 5:
+                #room overlap detected
+                a["block"]["conflict"] = True
+                a["block"]["conflict_with"] = b["program"]
+                b["block"]["conflict"] = True
+                a["block"]["conflict_with"] = a["program"]
+
+                msg = (
+                    f"{a['program']} (col {a['print_col']}) and "
+                    f"{b['program']} (col {b['print_col']}): "
+                    f"{a['room'].replace('_', ' ')} overlap at {to_time_str(a['time'])}"
+                )
+                if msg not in conflict_msgs:
+                    conflict_msgs.append(msg)
+
+    return conflict_msgs
 
 # ── Interval building ──────────────────────────────────────────────────────────
 
@@ -1054,6 +1120,7 @@ def solve_model(model, equip_intervals, class_usage_list=None):
         class_key = (entry["print_col"], entry["requested_time"])
         class_groups[class_key].append(entry)
 
+    logger.debug("CLASS GROUPS IN SOLVE MODEL: %s", list(class_groups.keys()))
     # Sort classes within each coach by actual solved start time
     # Then sort all classes across coaches by print_col then start time
     sorted_classes = sorted(
