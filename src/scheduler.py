@@ -157,7 +157,7 @@ def run_scheduler(day, classes, event_map):
                
                 flagged_msgs = [
                     f"{c['program']} (col {c['print_col']}) at {c['requested_time']} could not be scheduled — "
-                    f"{reason_messages.get(c.get('conflict_reason', 'equipment_conflict'), 'equipment_conflict')}"
+                    f"equipment_conflict"
                     for c in flagged
                 ]
                 result["conflicts"] = conflict_msgs + flagged_msgs if conflict_msgs else flagged_msgs
@@ -167,9 +167,8 @@ def run_scheduler(day, classes, event_map):
         problem_class = find_most_conflicting(remaining, program_equipment)
        
         logger.warning(
-            "Removing conflicting class: %s col %s | reason: %s",
-            problem_class["program"], problem_class["print_col"],
-            problem_class["conflict_reason"]
+            "Removing conflicting class: %s col %s", 
+            problem_class["program"], problem_class["print_col"]
         )
         flagged.append(problem_class)
         remaining = [c for c in remaining if c != problem_class]
@@ -236,15 +235,12 @@ def find_most_conflicting(classes, program_equipment):
 
 def add_flagged_classes(result, flagged, program_equipment):
     """
-    Renders classes that could not be scheduled at all, marking conflicting
-    blocks red. Flagged classes are shown using their preferred (first
-    listed) equipment option per apparatus — substitution is not attempted
-    for classes that already failed to schedule; they're surfaced as-is so
-    the manager can see and resolve the conflict manually.
+    Renders classes that could not be scheduled at all.
+    Only marks blocks as conflicts if they actually overlap with scheduled classes.
     """
     coaches = {c["print_col"]: c for c in result["coaches"]}
 
-    # Build a map of already-scheduled equipment usage: equip -> list of (start_min, end_min, program, print_col)
+    # Build a map of scheduled equipment usage for conflict detection
     scheduled_usage = {}
     for coach in result["coaches"]:
         for block in coach["blocks"]:
@@ -280,40 +276,18 @@ def add_flagged_classes(result, flagged, program_equipment):
                 })
             cursor += warmup_time
 
-        # Equipment blocks — check actual overlaps with scheduled classes
+        # Equipment blocks — check if they actually conflict with scheduled classes
         for equip in equipment_list:
             block_start = cursor
             block_end = cursor + block_time
-
-            # Check if this equipment has any overlap with already-scheduled usage
+           
+            # Check if this equipment has any overlap with scheduled classes
             usages = scheduled_usage.get(equip, [])
             overlapping = [
                 (prog, col) for (s, e, prog, col) in usages
                 if block_start < e and s < block_end
             ]
            
-            # Also check for room conflicts (FR room capacity)
-            room_conflict = False
-            room = get_room(equip)
-            if room == "fr_room":
-                # Check if any other class is using FR room at this time
-                for coach in result["coaches"]:
-                    for block in coach["blocks"]:
-                        if block["label"] in ("WARM UP", "COOL DOWN", "BREAK", "CONDITIONING"):
-                            continue
-                        if get_room(block["label"]) != "fr_room":
-                            continue
-                        if block.get("conflict", False):
-                            continue
-                        t_min = int(block["time"].split(":")[0]) * 60 + int(block["time"].split(":")[1])
-                        if block_start < t_min + 5 and t_min < block_end:
-                            # This block is in the FR room and overlaps
-                            room_conflict = True
-                            overlapping.append((block["program"], coach["print_col"]))
-                            break
-                    if room_conflict:
-                        break
-
             is_conflict = len(overlapping) > 0
             conflicting_with = overlapping[0][0] if overlapping else None
 
@@ -343,16 +317,7 @@ def add_flagged_classes(result, flagged, program_equipment):
         coach_data["blocks"].sort(key=lambda b: int(b["time"].replace(":", "")))
 
     result["coaches"] = list(coaches.values())
-
-    logger.debug("FLAGGED CLASSSES RENDERED: %s", [c["program"] for c in flagged])
-    for coach in coaches.values():
-        for block in coach["blocks"]:
-            if block.get("conflict"):
-                logger.debug("CONFLICT BLOCK: %s %s %s", block["time"], block["label"], block.get("conflict_with"))
-
     return result
-
-
 
 
 
@@ -475,59 +440,6 @@ def attempt_solve(classes, program_equipment, apply_room=True):
     return solve_model(model, equip_intervals, class_usage_list)
 
 
-# ── Detect Room ──────────────────────────────────────────────────────────
-
-def detect_room_conflicts(result, program_equipment):
-    """
-    After a no-room-constraint solve, detect which blocks are in the same 
-    room at overlapping times and tag them as conflicts.
-    Returns list of conflict message strings and mutates blocks in place
-    """
-    #Build a flat list of all placed blocks with their room
-    placed = []
-    for coach in result["coaches"]:
-        for block in coach["blocks"]:
-            if block["label"] in ("WARM UP", "COOL DOWN", "BREAK", "CONDITIONING"):
-                continue
-            room = get_room(block["label"])
-            if room == "main_gym":
-                continue
-            h, m = block["time"].split(":")
-            t = int(h) * 60 + int(m)
-            placed.append({
-                "time": t,
-                "room": room,
-                "label": block["label"],
-                "program": block["program"],
-                "print_col": coach["print_col"],
-                "block": block  #mutate conflict flag
-            })
-
-    conflict_msgs = []
-
-    for i, a in enumerate(placed):
-        for j, b in enumerate(placed):
-            if i >= j:
-                continue
-            if a["room"] != b["room"]:
-                continue
-            # Each block is 5min
-            if a["time"] < b["time"] + 5 and b["time"] < a["time"] + 5:
-                #room overlap detected
-                a["block"]["conflict"] = True
-                a["block"]["conflict_with"] = b["program"]
-                b["block"]["conflict"] = True
-                a["block"]["conflict_with"] = a["program"]
-
-                msg = (
-                    f"{a['program']} (col {a['print_col']}) and "
-                    f"{b['program']} (col {b['print_col']}): "
-                    f"{a['room'].replace('_', ' ')} overlap at {to_time_str(a['time'])}"
-                )
-                if msg not in conflict_msgs:
-                    conflict_msgs.append(msg)
-
-    return conflict_msgs
 
 # ── Interval building ──────────────────────────────────────────────────────────
 
@@ -538,6 +450,7 @@ def _build_equipment_intervals(
     class_usage_list, class_key, equip_intervals,
     preference_penalties
 ):
+
     """
     Creates CP-SAT interval variables for each apparatus slot in a class.
 
@@ -574,6 +487,7 @@ def _build_equipment_intervals(
     Returns:
         None — mutates all passed dicts/lists in place
     """
+
     duration = block_time
 
     if window_end - duration < window_start:
@@ -588,6 +502,7 @@ def _build_equipment_intervals(
         mini_presence = []
         bg_floor_possible = False
         option_records = []  # (presence_var, equip_name, start_var, end_var)
+        possible_rooms = set()
 
         for opt_idx, equip in enumerate(options):
             presence = model.new_bool_var(
@@ -606,15 +521,16 @@ def _build_equipment_intervals(
                 f"interval_{program}_{print_col}_{apparatus}_{opt_idx}"
             )
 
+            # Equipment conflicts use optional intervals (works correctly)
             equip_usage.setdefault(equip, []).append(option_interval)
 
             room = get_room(equip)
-            room_usage.setdefault(room, []).append(option_interval)
+            possible_rooms.add(room)
+           
             if room == "mini_room":
                 mini_presence.append(presence)
 
-            # BG Floor classification (only meaningful when BG FLOOR is one
-            # of this apparatus slot's options)
+            # BG Floor classification
             if equip.strip().upper() == "BG FLOOR":
                 bg_floor_possible = True
                 if is_competitive_program(program) and program in {"8 HR XCEL", "LAURELETTES"}:
@@ -627,16 +543,14 @@ def _build_equipment_intervals(
             presence_lits.append(presence)
             option_records.append((presence, equip, start_var, end_var))
 
-            # Preference penalty = 0 for the 1st listed equipment (preferred)
-            # penalty increases for each fallback step down the list.
+            # Preference penalty
             if opt_idx > 0:
                 preference_penalties.append(opt_idx * PREFERENCE_PENALTY_WEIGHT * presence)
 
-        # Exactly one equipment option is used for this apparatus slot
+        # Exactly one equipment option is used
         model.add_exactly_one(presence_lits)
 
-        # Single always-present "chosen" interval representing whichever
-        # option the solver ends up picking for this apparatus slot.
+        # Single always-present "chosen" interval
         chosen_start = model.new_int_var(
             window_start, window_end - duration,
             f"chosen_start_{program}_{print_col}_{apparatus}"
@@ -653,6 +567,40 @@ def _build_equipment_intervals(
             chosen_start, duration, chosen_end,
             f"chosen_interval_{program}_{print_col}_{apparatus}"
         )
+
+        # === ROOM OCCUPANCY INTERVALS ===
+        # For each room this apparatus can use, create an interval that's
+        # ONLY active if an option in that room is selected.
+        for room in possible_rooms:
+            if room == "main_gym":
+                continue
+           
+            # Find presence literals for options in this room
+            room_presence_lits = [
+                presence for presence, equip, _, _ in option_records
+                if get_room(equip) == room
+            ]
+           
+            if not room_presence_lits:
+                continue
+           
+            # Create a literal that's true if ANY option in this room is selected
+            if len(room_presence_lits) == 1:
+                room_active = room_presence_lits[0]
+            else:
+                room_active = model.new_bool_var(
+                    f"room_active_{room}_{program}_{print_col}_{apparatus}"
+                )
+                model.add(room_active == sum(room_presence_lits))
+           
+            # Optional interval that's active only when this room is selected
+            room_interval = model.new_optional_interval_var(
+                chosen_start, duration, chosen_end, room_active,
+                f"room_interval_{room}_{program}_{print_col}_{apparatus}"
+            )
+           
+            # Add to room_usage for room constraints
+            room_usage.setdefault(room, []).append(room_interval)
 
         class_usage_list[class_key]["items"].append({
             "apparatus": apparatus,
@@ -682,6 +630,7 @@ def _build_equipment_intervals(
             "APPARATUS SLOT | %s | %s | %d option(s): %s",
             program, apparatus, len(options), options
         )
+
 
 # ── Grouping constraint ────────────────────────────────────────────────────────
 
