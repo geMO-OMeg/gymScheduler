@@ -129,6 +129,8 @@ def run_scheduler(day, classes, event_map):
         if result_no_room["status"] == "ok":
             # Room constraint is the only problem then return result with room conflict warnings
             logger.debug("Pass 2 feasible.  Room constraint is the conflict source")
+            if flagged:
+                result_no_room = add_flagged_classes(result_no_room, flagged, program_equipment)
             room_conflicts = detect_room_conflicts(result_no_room, program_equipment)
             result_no_room["conflicts"] = room_conflicts
             result_no_room["status"] = "ok"

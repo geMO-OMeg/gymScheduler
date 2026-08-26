@@ -96,3 +96,6 @@ Apps Script
 0.7.2
 - update error messages for clearer issue-specific messages
 - added a room constraint for equipment in FR room which had been removed in 0.6.4
+
+0.8.0
+- modified iterative removal loop into a 2-pass validation to prevent unnecessary class removals.  Flag room conflicts instead.
