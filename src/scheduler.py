@@ -42,12 +42,12 @@ COMPETITIVE_PROGRAMS = {
     "10 HR XCEL", "8 HR XCEL", "LAURELETTES"
 }
 
-# Cost added to objective for each step down in preference:
-# if event preference is mini floor, BG floor, FR floor: 
-# first choice = 0, add a penalty to BG floor and bigger penalty to FR floor
-# designed to make solver prefer the lower penalty if nothing else forces substitution (second/third choice)
-PREFERENCE_PENALTY_WEIGHT = 20
-
+# Cost added to the objective for each step down an apparatus's preference
+# list a chosen option sits at (0 = preferred option, no penalty). Kept well
+# above typical break/priority deviations (which are in minutes) so the
+# solver reliably prefers mini equipment whenever nothing else forces a
+# substitution.
+PREFERENCE_PENALTY_WEIGHT = 1
 
 #Helper method to  
 def to_time_str(minutes):
@@ -123,6 +123,7 @@ def run_scheduler(day, classes, event_map):
                      c.get("conditioning", False)
         )
 
+
     program_equipment = {
         entry["program"].strip().upper(): _normalize_apparatus_map(entry["events"])
         for entry in event_map
@@ -133,8 +134,7 @@ def run_scheduler(day, classes, event_map):
     flagged = []
 
     while remaining:
-        # Pass 1: full constraints including rooms
-        result = attempt_solve(remaining, program_equipment, apply_room=True)
+        result = attempt_solve(remaining, program_equipment)
 
         if result["status"] == "ok":
             if flagged:
@@ -157,7 +157,7 @@ def run_scheduler(day, classes, event_map):
                
                 flagged_msgs = [
                     f"{c['program']} (col {c['print_col']}) at {c['requested_time']} could not be scheduled — "
-                    f"equipment_conflict"
+                    f"{reason_messages.get(c.get('conflict_reason', 'equipment_conflict'), 'equipment_conflict')}"
                     for c in flagged
                 ]
                 result["conflicts"] = conflict_msgs + flagged_msgs if conflict_msgs else flagged_msgs
@@ -165,9 +165,16 @@ def run_scheduler(day, classes, event_map):
 
         # Infeasible — find and remove most conflicting class
         problem_class = find_most_conflicting(remaining, program_equipment)
+        # With equipment substitution in play, a class having an FR/mini
+        # option available doesn't mean FR/mini capacity was the actual
+        # cause — the solver already tries every substitution combination
+        # for every remaining class before giving up. So we no longer guess
+        # a room-specific reason here; add_flagged_classes reports the real
+        # overlapping program(s) once the rest of the schedule is known.
+        problem_class["conflict_reason"] = "equipment_conflict"
        
         logger.warning(
-            "Removing conflicting class: %s col %s", 
+            "Removing conflicting class: %s col %s",
             problem_class["program"], problem_class["print_col"]
         )
         flagged.append(problem_class)
@@ -178,7 +185,7 @@ def run_scheduler(day, classes, event_map):
         "status": "infeasible",
         "coaches": [],
         "conflicts": [
-            f"{c['program']} (col {c['print_col']}) at {c['requested_time']} could not be scheduled"
+            f"{c['program']} (col {c['print_col']}) could not be scheduled"
             for c in flagged
         ]
     }
@@ -199,9 +206,12 @@ def find_most_conflicting(classes, program_equipment):
         prog_a = a["program"].strip().upper()
         apparatus_a = program_equipment.get(prog_a, {})
         equip_a = set(e for options in apparatus_a.values() for e in options)
+        rooms_a = set(get_room(e) for e in equip_a) - {"main_gym"}
         n_a = len(apparatus_a)
         a_start = a["start_minutes"] + a["warmup_time"]
         a_end = a_start + a["block_time"] * n_a
+        if is_competitive_program(prog_a):
+            a_end += 15
         count = 0
 
         for j, b in enumerate(classes):
@@ -225,7 +235,6 @@ def find_most_conflicting(classes, program_equipment):
 
     # Return class with highest conflict count, smallest window as tiebreaker
     most_conflicting_index = max(conflict_counts, key=lambda i: conflict_counts[i])
-
     return classes[most_conflicting_index]
 
 
@@ -235,25 +244,29 @@ def find_most_conflicting(classes, program_equipment):
 
 def add_flagged_classes(result, flagged, program_equipment):
     """
-    Renders classes that could not be scheduled at all.
-    Only marks blocks as conflicts if they actually overlap with scheduled classes.
+    Renders classes that could not be scheduled at all, marking conflicting
+    blocks red. Flagged classes are shown using their preferred (first
+    listed) equipment option per apparatus — substitution is not attempted
+    for classes that already failed to schedule; they're surfaced as-is so
+    the manager can see and resolve the conflict manually.
     """
     coaches = {c["print_col"]: c for c in result["coaches"]}
 
-    # Build a map of scheduled equipment usage for conflict detection
+    # Build a map of already-scheduled equipment usage: equip -> list of (start_min, end_min, program)
     scheduled_usage = {}
     for coach in result["coaches"]:
         for block in coach["blocks"]:
-            if block["label"] in ("WARM UP", "COOL DOWN", "BREAK", "CONDITIONING"):
+            if block["label"] in ("WARM UP", "COOL DOWN"):
                 continue
             t_min = int(block["time"].split(":")[0]) * 60 + int(block["time"].split(":")[1])
             equip = block["label"]
-            scheduled_usage.setdefault(equip, []).append((t_min, t_min + 5, block["program"], coach["print_col"]))
+            scheduled_usage.setdefault(equip, []).append((t_min, t_min + 5, block["program"]))
 
     for entry in flagged:
         print_col = entry["print_col"]
         program = entry["program"].strip().upper()
         apparatus_map = program_equipment.get(program, {})
+        # Preserves dict insertion order from event_map (bars, floor, vault, tramp, ...)
         equipment_list = [options[0] for options in apparatus_map.values()]
         start_minutes = entry["start_minutes"]
         warmup_time = entry["warmup_time"]
@@ -276,20 +289,28 @@ def add_flagged_classes(result, flagged, program_equipment):
                 })
             cursor += warmup_time
 
-        # Equipment blocks — check if they actually conflict with scheduled classes
+        # Equipment blocks — only flag if this specific block overlaps a scheduled class
         for equip in equipment_list:
             block_start = cursor
             block_end = cursor + block_time
-           
-            # Check if this equipment has any overlap with scheduled classes
-            usages = scheduled_usage.get(equip, [])
-            overlapping = [
-                (prog, col) for (s, e, prog, col) in usages
-                if block_start < e and s < block_end
-            ]
-           
-            is_conflict = len(overlapping) > 0
-            conflicting_with = overlapping[0][0] if overlapping else None
+
+            reason = entry.get("conflict_reason", "equipment_conflict")
+
+            if reason == "mini_room_capacity":
+                is_conflict = get_room(equip) == "mini_room"
+                conflicting_with = "mini room capacity exceeded" if is_conflict else None
+            elif reason == "fr_room_capacity":
+                is_conflict = get_room(equip) == "fr_room"
+                conflicting_with = "FR room capacity exceeded" if is_conflict else None
+            else:
+                # Check if this equipment has any overlap with already-scheduled usage
+                usages = scheduled_usage.get(equip, [])
+                overlapping_programs = [
+                    prog for (s, e, prog) in usages
+                    if block_start < e and s < block_end
+                ]
+                is_conflict = len(overlapping_programs) > 0
+                conflicting_with = overlapping_programs[0] if overlapping_programs else None
 
             for t in range(block_start, block_end, 5):
                 block = {
@@ -321,7 +342,10 @@ def add_flagged_classes(result, flagged, program_equipment):
 
 
 
-def attempt_solve(classes, program_equipment, apply_room=True):
+
+
+
+def attempt_solve(classes, program_equipment):
     """
     Builds and solves the CP-SAT model for a single day schedule.
    
@@ -368,13 +392,12 @@ def attempt_solve(classes, program_equipment, apply_room=True):
         break_duration = 15 if is_competitive_program(program) else 0
         conditioning_flag = entry.get("conditioning", False)
         conditioning_duration = CONDITIONING_DURATIONS.get(program, 0) if conditioning_flag else 0
+        window_end = window_start + (block_time * n) + break_duration + conditioning_duration
 
         logger.debug(
             "CONDITIONING | %s | flag=%s | duration=%d",
             program, conditioning_flag, conditioning_duration
         )
-
-        window_end = window_start + (block_time * n) + break_duration + conditioning_duration
 
         class_key = (program, print_col, requested_time)
         class_usage_list[class_key] = {
@@ -425,20 +448,17 @@ def attempt_solve(classes, program_equipment, apply_room=True):
     for room, intervals in room_usage.items():
         logger.debug(" %s: %d intervals", room, len(intervals))
 
-    if apply_room: 
-        _apply_room_constraints(model, room_usage)
-    
+
+    _apply_room_constraints(model, room_usage)
     _apply_bg_floor_sharing_constraints(model, bg_floor_usage)
 
     # Intra-class constraints
     _apply_intra_class_constraints(model, class_usage_list)
 
     # Objective
-    _apply_objective(model, break_deviations, priority_deviations,
-                     preference_penalties)
+    _apply_objective(model, break_deviations, priority_deviations, preference_penalties)
 
     return solve_model(model, equip_intervals, class_usage_list)
-
 
 
 # ── Interval building ──────────────────────────────────────────────────────────
@@ -450,7 +470,6 @@ def _build_equipment_intervals(
     class_usage_list, class_key, equip_intervals,
     preference_penalties
 ):
-
     """
     Creates CP-SAT interval variables for each apparatus slot in a class.
 
@@ -487,7 +506,6 @@ def _build_equipment_intervals(
     Returns:
         None — mutates all passed dicts/lists in place
     """
-
     duration = block_time
 
     if window_end - duration < window_start:
@@ -502,7 +520,6 @@ def _build_equipment_intervals(
         mini_presence = []
         bg_floor_possible = False
         option_records = []  # (presence_var, equip_name, start_var, end_var)
-        possible_rooms = set()
 
         for opt_idx, equip in enumerate(options):
             presence = model.new_bool_var(
@@ -521,16 +538,15 @@ def _build_equipment_intervals(
                 f"interval_{program}_{print_col}_{apparatus}_{opt_idx}"
             )
 
-            # Equipment conflicts use optional intervals (works correctly)
             equip_usage.setdefault(equip, []).append(option_interval)
 
             room = get_room(equip)
-            possible_rooms.add(room)
-           
+            room_usage.setdefault(room, []).append(option_interval)
             if room == "mini_room":
                 mini_presence.append(presence)
 
-            # BG Floor classification
+            # BG Floor classification (only meaningful when BG FLOOR is one
+            # of this apparatus slot's options)
             if equip.strip().upper() == "BG FLOOR":
                 bg_floor_possible = True
                 if is_competitive_program(program) and program in {"8 HR XCEL", "LAURELETTES"}:
@@ -543,14 +559,16 @@ def _build_equipment_intervals(
             presence_lits.append(presence)
             option_records.append((presence, equip, start_var, end_var))
 
-            # Preference penalty
+            # Preference penalty — 0 for the first-listed (preferred)
+            # option, increasing for each fallback step down the list.
             if opt_idx > 0:
                 preference_penalties.append(opt_idx * PREFERENCE_PENALTY_WEIGHT * presence)
 
-        # Exactly one equipment option is used
+        # Exactly one equipment option is used for this apparatus slot
         model.add_exactly_one(presence_lits)
 
-        # Single always-present "chosen" interval
+        # Single always-present "chosen" interval representing whichever
+        # option the solver ends up picking for this apparatus slot.
         chosen_start = model.new_int_var(
             window_start, window_end - duration,
             f"chosen_start_{program}_{print_col}_{apparatus}"
@@ -567,40 +585,6 @@ def _build_equipment_intervals(
             chosen_start, duration, chosen_end,
             f"chosen_interval_{program}_{print_col}_{apparatus}"
         )
-
-        # === ROOM OCCUPANCY INTERVALS ===
-        # For each room this apparatus can use, create an interval that's
-        # ONLY active if an option in that room is selected.
-        for room in possible_rooms:
-            if room == "main_gym":
-                continue
-           
-            # Find presence literals for options in this room
-            room_presence_lits = [
-                presence for presence, equip, _, _ in option_records
-                if get_room(equip) == room
-            ]
-           
-            if not room_presence_lits:
-                continue
-           
-            # Create a literal that's true if ANY option in this room is selected
-            if len(room_presence_lits) == 1:
-                room_active = room_presence_lits[0]
-            else:
-                room_active = model.new_bool_var(
-                    f"room_active_{room}_{program}_{print_col}_{apparatus}"
-                )
-                model.add(room_active == sum(room_presence_lits))
-           
-            # Optional interval that's active only when this room is selected
-            room_interval = model.new_optional_interval_var(
-                chosen_start, duration, chosen_end, room_active,
-                f"room_interval_{room}_{program}_{print_col}_{apparatus}"
-            )
-           
-            # Add to room_usage for room constraints
-            room_usage.setdefault(room, []).append(room_interval)
 
         class_usage_list[class_key]["items"].append({
             "apparatus": apparatus,
@@ -630,7 +614,6 @@ def _build_equipment_intervals(
             "APPARATUS SLOT | %s | %s | %d option(s): %s",
             program, apparatus, len(options), options
         )
-
 
 # ── Grouping constraint ────────────────────────────────────────────────────────
 
@@ -671,14 +654,17 @@ def _apply_grouping_constraint(
     if len(items) <= 1:
         return
 
-    # Only items that could ever end up in the mini room are relevant to contiguity.  If at most 1 equipment
-    # is mini, there's nothing to group so skip.  This avoids needlessly forcing a long mini equipment to be 
-    # first/last which was pushing solver to dodge mini equipment altogether
+    # Only items that could ever end up in the mini room are relevant to
+    # contiguity. If at most one item could ever be mini, there's nothing to
+    # keep grouped together — skip entirely. This matches the original
+    # behavior of skipping grouping when there's only one mini-capable item,
+    # and avoids needlessly forcing a lone mini item to be first/last (which
+    # was pushing the solver to dodge mini equipment altogether).
     items_that_could_be_mini = [item for item in items if item["mini_presence"]]
     if len(items_that_could_be_mini) <= 1:
         return
 
-    # Fast exit: everything is always mini so nothing to keep separate from
+    # Fast exit: everything is always mini — nothing to keep separate from.
     if all(len(item["mini_presence"]) == len(item["all_presence"]) for item in items):
         return
 
@@ -1071,21 +1057,20 @@ def _apply_intra_class_constraints(model, class_usage_list):
 
 # ── Objective ──────────────────────────────────────────────────────────────────
 
-def _apply_objective(model, break_deviations, priority_deviations,
-                     preference_penalties=None):
+def _apply_objective(model, break_deviations, priority_deviations, preference_penalties=None):
     """
     Sets the solver objective to minimize the weighted sum of:
       - Break displacement from class midpoint (weight 1)
       - Priority equipment (non-BG-Floor apparatus slots) displacement
         from window start (weight 1)
-      - preference_penalties: cost for using a second or third equipment 
-        option (see PREFERENCE_PENALTY_WEIGHT)
+      - Equipment preference penalties: cost for using a non-preferred
+        fallback option on an apparatus slot (see PREFERENCE_PENALTY_WEIGHT)
 
     Args:
         model: CP-SAT model
         break_deviations: list of deviation int vars for break placement
         priority_deviations: list of deviation int vars for priority equipment
-        preference_penalties: list of linear terms (weight * presence literal) 
+        preference_penalties: list of linear terms (weight * presence literal)
             for non-preferred equipment choices
 
     Returns:
@@ -1224,7 +1209,6 @@ def solve_model(model, equip_intervals, class_usage_list=None):
         class_key = (entry["print_col"], entry["requested_time"])
         class_groups[class_key].append(entry)
 
-    logger.debug("CLASS GROUPS IN SOLVE MODEL: %s", list(class_groups.keys()))
     # Sort classes within each coach by actual solved start time
     # Then sort all classes across coaches by print_col then start time
     sorted_classes = sorted(

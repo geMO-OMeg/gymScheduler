@@ -98,4 +98,7 @@ Apps Script
 - added a room constraint for equipment in FR room which had been removed in 0.6.4
 
 0.8.0
-- modified iterative removal loop into a 2-pass validation to prevent unnecessary class removals.  Flag room conflicts instead.
+- modified iterative removal loop into a 2-pass validation to prevent unnecessary class removals. Flag room conflicts instead.
+
+0.9.0
+- Implemented equipment listing to allow classes to use alternative equipment in other rooms when regular equipment conflicts.
