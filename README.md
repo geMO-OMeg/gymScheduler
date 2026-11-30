@@ -1,70 +1,59 @@
-Constraint Scheduling Engine
+# Constraint Scheduling Engine
 
-Project Overview
-An automated scheduling system for a gymnastics facility that assigns classes
-to equipment time slots, resolves equipment conflicts, and writes formatted
-daily schedules back to Google Sheets.
+A scheduling system for a gymnastics facility. Program managers enter classes
+and coaches in Google Sheets; a constraint solver assigns equipment time slots,
+resolves conflicts, and writes the finished daily schedule back to the sheet.
 
-Tech Stack
-Python | Google OR-Tools | Google Sheets | Apps Script | JSON APIs | Google Cloud Run
+**Why it exists:** Schedules were manually created, requiring hours of work and making the process difficult to teach to new employees. Coordinating shared equipment and room availability further complicated scheduling and increased the risk of conflicts.
 
-Current Status
-- Solver logic (layer 3): under active development
-- Apps Script data pipeline (layer 2): tested and running
-- Google Sheets UI (layer 1): built and running, final aesthetic touches pending
-- Output formatter (layer 4): built and running, PDF generation not yet implemented
+![Schedule output](images/scheduler_output_example.png)
+*[Generated Schedule: After the coordinator selects class types and time slots, the system generates a color-coded daily schedule showing each coach's class assignments, times, and allocated equipment.]*
 
-System Architecture
+**Stack:** Python · FastAPI · Google OR-Tools (CP-SAT) · Google Sheets · Apps Script · Docker · Google Cloud Run
 
-Layer 1 -- Google Sheets UI
-Program managers enter class and coach assignments. Output columns D-K are
-written by the backend and treated as read-only. Each weekday has two sheets
-(e.g. Monday 1 / Monday 2) representing Week A and Week B schedules.
+## How it works
 
-Layer 2 -- Apps Script
-Reads input columns A/B per sheet. Validates entries and coach overlaps before
-sending. Packages rec and competitive classes into a dual-sheet JSON payload,
-sends HTTPS POST to backend. Receives result.A and result.B and writes each
-to the corresponding sheet. Dynamic startHour ensures early-starting classes
-(e.g. competitive warmups) are not clipped by the sheet grid.
+```
+Sheets UI  →  Apps Script  →  FastAPI + OR-Tools (Cloud Run)  →  Apps Script  →  Sheets UI
+ (input)      (validate,       (solve, return JSON)               (format,         (output)
+               package, POST)                                      write back)
+```
 
-Layer 3 -- Python / FastAPI Backend (Cloud Run)
-Receives JSON payload, runs OR-Tools CP-SAT solver. Returns structured JSON.
+1. **Sheets UI:** managers enter classes and coaches. Output columns are written by the backend and are read-only.
+2. **Apps Script:** validates entries and coach overlaps, packages them as JSON, and POSTs to the backend.
+3. **Solver (FastAPI on Cloud Run):** builds and solves the constraint model, returns structured JSON.
+4. **Formatter:** maps solver output to per-coach, per-slot labels, color-coded by equipment.
 
-Solver behaviour:
-- Iterative removal loop: removes most conflicting class, retries until feasible,
-  re-adds removed classes as red-flagged blocks
-- Room constraints: no two classes share mini room or FR room simultaneously
-- Equipment grouping: mini equipment must be contiguous (mini-mini-large or
-  large-mini-mini, never mini-large-mini) for young rec classes
-- Competitive breaks: 15-minute moveable break interval per competitive class,
-  never first or last block, soft preference for midpoint placement
-- Contiguous block constraint: equipment blocks within a class have no gaps
-  (break duration explicitly accounted for in competitive class windows)
-- No two classes use the same equipment simultaneously
-- Solver time limit: 10 seconds with iterative removal fallback
+## Constraints the solver enforces
 
-Layer 4 -- Output Formatter
-Maps solver output to per-coach, per-timeslot labels. Written to Google Sheets
-by Apps Script. Color-coded by equipment for visual identification.
-Future: attendance sheets, coach schedule PDFs.
+- No two classes use the same equipment or room at the same time
+- Equipment blocks within a class are contiguous, with no gaps
+- Young rec classes group smaller equipment together (never small-large-small)
+- Competitive classes get a movable 15-minute break, never first or last, preferably near the middle
 
-Deployment
-Platform:   Google Cloud Run (pay per request, scales to zero)
-Container:  Docker image → gcr.io/[project-id]/gym-scheduler
-Redeploy:   ./deploy.sh (docker build + push + gcloud run deploy)
-Logs:       Cloud Run console (StreamHandler, DEBUG level)
-Auth:       Currently open — add IAP or API key before production
+## Design decisions
 
-Next Steps
-- Comp vault / BG Floor priority for competitive classes
-- 8 HR XCEL / Laurelettes BG Floor sharing with rec classes
-- Tots/BBYS vs Kinder simultaneous warning in Apps Script
-- Saturday 1:45pm cutoff validation
-- Conditioning blocks (manager-flagged, weekly awareness)
-- Cross-sheet rec class assignment swap (solver-driven Week A/B placement)
-- Lock/freeze system for post-notification schedule changes
+- **CP-SAT:** Why: the problem is mostly hard constraints plus a few soft preferences, which CP-SAT handles well"
+- **Iterative removal instead of failing:** when no feasible schedule exists, the solver removes the most conflicting class, retries, then re-adds removed classes as red-flagged blocks. A partial schedule with clear flags is more useful to a manager than an error.
+- **Cloud Run:** Why: pay per request and scales to zero, which suits a tool used a few times before a season
+- **Sheets as the UI:** Why: the staff already work in Sheets therefore no new tool to learn
+
+## Status
+
+- Sheets UI, Apps Script pipeline, output formatter: working
+- Solver: under active development
+- Not yet implemented: PDF schedule export
+- **Known limitation:** the backend endpoint is currently unauthenticated; add IAP or an API key before production use
+
+## Roadmap
+
+- Competitive vault/floor priority
 - Attendance sheet generation
-- Backend auth before production handoff
-- PDF generation for coach schedules
-- Full code cleanup pass
+- Lock/freeze for schedules after coaches are notified
+
+
+## Deploying
+
+`./deploy.sh` builds the Docker image, pushes it, and deploys to Cloud Run.
+
+[Built with AI assistance (Claude) for code generation and review; architecture and constraint design are my own.]
